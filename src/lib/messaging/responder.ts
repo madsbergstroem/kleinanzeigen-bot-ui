@@ -126,6 +126,9 @@ const REVIEW_POLL_INTERVAL = 5_000; // 5s base
 const REVIEW_POLL_JITTER = 3_000; // +0-3s → effective 5-8s
 const MAX_HANDLED_MESSAGES = 1000;
 
+// Circuit breaker: trip and stop polling after consecutive poll errors (e.g. invalid session, IP ban)
+export const MAX_CONSECUTIVE_POLL_ERRORS = 3;
+
 // Out-of-office mode: short randomized delay to avoid burst-sending identical notes
 const OOO_MIN_DELAY = 5_000; // 5s minimum before sending
 const OOO_MAX_JITTER = 15_000; // +0-15s → effective 5-20s
@@ -179,13 +182,15 @@ interface ResponderState {
   // Conversations that already received the out-of-office note this period
   oooRepliedConversations: Set<string>;
   timeoutId?: ReturnType<typeof setTimeout>;
+  consecutiveErrors?: number;
+  lastError?: string;
 }
 
 // Persist across HMR
 const g = globalThis as unknown as { __responderStates?: Map<string, ResponderState> };
 if (!g.__responderStates) g.__responderStates = new Map();
 
-function getState(workspace: string): ResponderState {
+export function getState(workspace: string): ResponderState {
   let state = g.__responderStates!.get(workspace);
   if (!state || !state.handledMessages) {
     state = {
@@ -198,6 +203,8 @@ function getState(workspace: string): ResponderState {
       handledMessages: new Set(),
       pendingReplies: state?.pendingReplies ?? new Map(),
       oooRepliedConversations: state?.oooRepliedConversations ?? new Set(),
+      consecutiveErrors: state?.consecutiveErrors ?? 0,
+      lastError: state?.lastError,
     };
     g.__responderStates!.set(workspace, state);
   }
@@ -268,7 +275,7 @@ async function generateReply(
 /**
  * Check for new inbound messages and generate replies.
  */
-async function pollAndRespond(workspace: string): Promise<void> {
+export async function pollAndRespond(workspace: string): Promise<void> {
   const state = getState(workspace);
   if (state.mode === 'off') return;
 
@@ -285,6 +292,8 @@ async function pollAndRespond(workspace: string): Promise<void> {
 
   try {
     const data = await listConversations(workspace, 0, 25);
+    state.consecutiveErrors = 0;
+    state.lastError = undefined;
     if (!data.conversations) return;
 
     for (const conv of data.conversations) {
@@ -387,7 +396,28 @@ async function pollAndRespond(workspace: string): Promise<void> {
       }
     }
   } catch (err) {
-    console.warn(`[responder] Poll error: ${(err as Error).message}`);
+    const errMsg = (err as Error).message;
+    state.consecutiveErrors = (state.consecutiveErrors ?? 0) + 1;
+    state.lastError = errMsg;
+    console.warn(`[responder] Poll error (${state.consecutiveErrors}/${MAX_CONSECUTIVE_POLL_ERRORS}): ${errMsg}`);
+
+    if (state.consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+      console.error(
+        `[responder] Circuit breaker tripped for workspace ${workspace} after ${state.consecutiveErrors} consecutive errors: ${errMsg}. Stopping responder to prevent login loops and IP bans.`
+      );
+      stopResponder(workspace);
+
+      // Persist mode: 'off' to disk so the responder does not auto-restart on the next server reboot
+      try {
+        const rulesPath = path.join(workspace, '.messaging-rules.yaml');
+        if (fs.existsSync(rulesPath)) {
+          const rulesContent = fs.readFileSync(rulesPath, 'utf-8');
+          fs.writeFileSync(rulesPath, rulesContent.replace(/^mode:\s*.*$/m, "mode: 'off'"), 'utf-8');
+        }
+      } catch (writeErr) {
+        console.warn(`[responder] Failed to persist circuit-breaker mode to disk: ${(writeErr as Error).message}`);
+      }
+    }
   }
 }
 
@@ -400,7 +430,8 @@ function scheduleNextPoll(workspace: string): void {
 
   const base = state.mode === 'review' ? REVIEW_POLL_INTERVAL : AUTO_POLL_INTERVAL;
   const maxJitter = state.mode === 'review' ? REVIEW_POLL_JITTER : AUTO_POLL_JITTER;
-  const jitter = base + Math.random() * maxJitter;
+  const backoffMultiplier = state.consecutiveErrors ? Math.min(2 ** state.consecutiveErrors, 8) : 1;
+  const jitter = (base + Math.random() * maxJitter) * backoffMultiplier;
   state.timeoutId = setTimeout(async () => {
     await pollAndRespond(workspace).catch(() => {});
     scheduleNextPoll(workspace);
@@ -449,6 +480,8 @@ export function startResponder(workspace: string, mode: 'auto' | 'review' | 'out
     handledMessages: oldState?.handledMessages ?? new Set(),
     pendingReplies: new Map(),
     oooRepliedConversations,
+    consecutiveErrors: 0,
+    lastError: undefined,
   };
   g.__responderStates!.set(workspace, state);
 
@@ -480,6 +513,8 @@ export function getResponderStatus(workspace: string): {
   sentCount: number;
   oooSentCount: number;
   pendingCount: number;
+  consecutiveErrors?: number;
+  lastError?: string;
   pendingReplies: Array<{
     conversationId: string;
     buyerName: string;
@@ -505,6 +540,8 @@ export function getResponderStatus(workspace: string): {
     lastPoll: state.lastPoll,
     sentCount: state.sentCount,
     oooSentCount: state.oooSentCount,
+    consecutiveErrors: state.consecutiveErrors,
+    lastError: state.lastError,
     pendingCount: pending.filter(p => p.status === 'pending').length,
     pendingReplies: pending,
   };
